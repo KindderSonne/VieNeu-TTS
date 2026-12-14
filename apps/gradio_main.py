@@ -35,7 +35,7 @@ except ImportError:
     HAS_FITZ = False
     fitz = None
 
-from apps.srt_speech import srt_to_speech
+from apps.srt_speech import srt_files_to_speech, srt_to_speech
 from apps.user_voices import (
     load_user_voices, save_user_voice, delete_user_voice, list_user_voices, supports_saving,
 )
@@ -2134,6 +2134,21 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
                             inputs=[srt_file],
                             label="Ví dụ file .srt (bấm để nạp thử — số thứ tự, mốc thời gian, lời thoại)",
                         )
+                        gr.Markdown("### Tạo audio hàng loạt")
+                        gr.Markdown(
+                            "Chọn nhiều file **.srt** để tạo **một audio riêng cho mỗi file**. "
+                            "Các audio tạo được sẽ được đóng gói thành một file ZIP."
+                        )
+                        srt_files = gr.File(
+                            label="📝 Các file phụ đề .srt",
+                            file_types=[".srt"],
+                            file_count="multiple",
+                            type="filepath",
+                        )
+                        btn_generate_srt_batch = gr.Button(
+                            "🎵 Tạo audio hàng loạt", variant="primary", interactive=False
+                        )
+                        srt_batch_output = gr.File(label="📦 Tải các audio (.zip)")
 
                     # --- TAB 4: VOICE CLONING (v3 Turbo / Nano, v2 GPU) ---
                     # Shown whenever the selected backbone can clone (load_model / on_backbone_change
@@ -2607,7 +2622,11 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
             """The loaded model's presets for the SRT tab, fetched when the tab
             opens so the tab needs no plumbing into the model-load handler."""
             if not model_loaded or tts is None:
-                return gr.update(choices=[], value=None), gr.update(interactive=False)
+                return (
+                    gr.update(choices=[], value=None),
+                    gr.update(interactive=False),
+                    gr.update(interactive=False),
+                )
             try:
                 voices = tts.list_preset_voices()
             except Exception:
@@ -2616,9 +2635,17 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
             values = [v[1] if isinstance(v, tuple) else v for v in voices]
             if default_v not in values and values:
                 default_v = values[0]
-            return gr.update(choices=voices, value=default_v), gr.update(interactive=bool(values) and hasattr(tts, "infer_batch"))
+            interactive = bool(values) and hasattr(tts, "infer_batch")
+            return (
+                gr.update(choices=voices, value=default_v),
+                gr.update(interactive=interactive),
+                gr.update(interactive=interactive),
+            )
 
-        srt_tab.select(_srt_voices, outputs=[srt_voice, btn_generate_srt])
+        srt_tab.select(
+            _srt_voices,
+            outputs=[srt_voice, btn_generate_srt, btn_generate_srt_batch],
+        )
 
         def _srt_run(srt_path, voice_choice, keep_timing, fmt, use_batch_flag, batch_size):
             _STOP_EVENT.clear()
@@ -2637,6 +2664,24 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
         btn_generate_srt.click(lambda: gr.update(visible=False), outputs=[download_btn])
         btn_generate_srt.click(lambda: gr.update(interactive=True), outputs=btn_stop)
         srt_gen_event.then(fn=on_audio_generated, inputs=[audio_output], outputs=[download_btn])
+
+        def _srt_batch_run(srt_paths, voice_choice, keep_timing, fmt, use_batch_flag, batch_size):
+            _STOP_EVENT.clear()
+            bs = max(1, int(batch_size)) if use_batch_flag else 1
+            yield from srt_files_to_speech(
+                tts, srt_paths, resolve_voice_id(voice_choice), bool(keep_timing), fmt,
+                stop_requested=_STOP_EVENT.is_set, batch_size=bs,
+            )
+
+        srt_batch_gen_event = btn_generate_srt_batch.click(
+            fn=wrap_with_estimate(_srt_batch_run),
+            inputs=[srt_files, srt_voice, srt_keep_timing, srt_format, use_batch, max_batch_size_run],
+            outputs=[srt_batch_output, status_output, estimate_output],
+        )
+        btn_generate_srt_batch.click(lambda: None, outputs=[srt_batch_output])
+        btn_generate_srt_batch.click(lambda: gr.update(interactive=True), outputs=btn_stop)
+        srt_batch_gen_event.then(lambda: gr.update(interactive=False), outputs=btn_stop)
+        btn_stop.click(lambda: None, outputs=[srt_batch_output])
         # Also connect the stop button to hide download
         btn_stop.click(
             fn=lambda: gr.update(visible=False),

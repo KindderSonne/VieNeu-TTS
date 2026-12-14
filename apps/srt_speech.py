@@ -18,6 +18,7 @@ import os
 import re
 import tempfile
 import time
+import zipfile
 from dataclasses import dataclass
 from typing import Callable, Iterator, Optional
 
@@ -114,26 +115,39 @@ def concatenate(clips: list[np.ndarray], sr: int, gap_s: float = 0.5) -> np.ndar
     return np.concatenate(parts) if parts else np.zeros(sr, dtype=np.float32)
 
 
-def write_audio(track: np.ndarray, sr: int, fmt: str) -> tuple[str, str]:
-    """Write to a temp file; MP3 when libsndfile can, else WAV. Returns (path, note)."""
+def write_audio(
+    track: np.ndarray,
+    sr: int,
+    fmt: str,
+    output_name: Optional[str] = None,
+) -> tuple[str, str]:
+    """Write to a temp file, optionally retaining a requested basename."""
     peak = float(np.abs(track).max()) if track.size else 0.0
     if peak > 0.98:
         track = track * (0.98 / peak)
-    if fmt.lower() == "mp3" and "MP3" in sf.available_formats():
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+
+    output_dir = tempfile.mkdtemp(prefix="vieneu-audio-") if output_name else None
+
+    def output_path(extension: str) -> str:
+        if output_dir:
+            return os.path.join(output_dir, f"{os.path.basename(output_name)}{extension}")
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=extension)
         tmp.close()
+        return tmp.name
+
+    if fmt.lower() == "mp3" and "MP3" in sf.available_formats():
+        path = output_path(".mp3")
         try:
-            sf.write(tmp.name, track, sr, format="MP3")
-            return tmp.name, ""
+            sf.write(path, track, sr, format="MP3")
+            return path, ""
         except Exception as e:  # noqa: BLE001 — fall back to WAV below
             note = f" (MP3 không ghi được: {e}; đã xuất WAV)"
-            os.unlink(tmp.name)
+            os.unlink(path)
     else:
         note = " (MP3 không khả dụng trên máy này; đã xuất WAV)" if fmt.lower() == "mp3" else ""
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
-    tmp.close()
-    sf.write(tmp.name, track, sr)
-    return tmp.name, note
+    path = output_path(".wav")
+    sf.write(path, track, sr)
+    return path, note
 
 
 def srt_to_speech(
@@ -211,9 +225,87 @@ def srt_to_speech(
     else:
         track = concatenate(clips, sr)
         timing_note = " Các câu nối tiếp nhau, cách 0,5 giây."
-    path, note = write_audio(track, sr, fmt)
+    output_name = os.path.splitext(os.path.basename(srt_path))[0] or "audio"
+    path, note = write_audio(track, sr, fmt, output_name)
     dur = len(track) / sr
     yield path, (
         f"✅ Xong {n} câu trong {time.time() - t0:.1f}s — audio {dur / 60:.0f} phút {dur % 60:.0f} giây."
         + timing_note + note
     )
+
+
+def srt_files_to_speech(
+    tts,
+    srt_paths: Optional[list[str]],
+    voice_id: Optional[str],
+    keep_timing: bool,
+    fmt: str,
+    stop_requested: Callable[[], bool],
+    batch_size: int = 32,
+) -> Iterator[tuple[Optional[str], str]]:
+    """Generate one audio file per SRT and return the successful files in a ZIP."""
+    if not srt_paths:
+        yield None, "⚠️ Hãy tải lên ít nhất một file .srt."
+        return
+
+    audio_paths: list[str] = []
+    completed: list[tuple[str, str]] = []
+    failures: list[str] = []
+    archive_path: Optional[str] = None
+    try:
+        for file_number, srt_path in enumerate(srt_paths, 1):
+            if stop_requested():
+                yield None, "⏹️ Đã dừng."
+                return
+
+            filename = os.path.basename(srt_path)
+            generated_audio_path: Optional[str] = None
+            last_status = ""
+            for audio_path, status in srt_to_speech(
+                tts, srt_path, voice_id, keep_timing, fmt, stop_requested, batch_size
+            ):
+                if audio_path:
+                    generated_audio_path = audio_path
+                    audio_paths.append(audio_path)
+                last_status = status
+                yield None, f"📄 File {file_number}/{len(srt_paths)} — {filename}: {status}"
+                if stop_requested():
+                    return
+
+            if generated_audio_path:
+                stem = os.path.splitext(filename)[0] or f"audio_{file_number}"
+                extension = os.path.splitext(generated_audio_path)[1] or ".wav"
+                archive_name = f"{stem}{extension}"
+                existing_names = {name.casefold() for _, name in completed}
+                suffix = 2
+                while archive_name.casefold() in existing_names:
+                    archive_name = f"{stem}_{suffix}{extension}"
+                    suffix += 1
+                completed.append((generated_audio_path, archive_name))
+            else:
+                failures.append(f"{filename}: {last_status}")
+
+        if not completed:
+            yield None, "❌ Không tạo được audio nào.\n" + "\n".join(failures)
+            return
+
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".zip")
+        archive_path = tmp.name
+        tmp.close()
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for audio_path, archive_name in completed:
+                archive.write(audio_path, arcname=archive_name)
+
+        message = f"✅ Đã tạo {len(completed)}/{len(srt_paths)} file audio. Tải ZIP bên dưới."
+        if failures:
+            message += "\n\nFile lỗi:\n" + "\n".join(failures)
+        yield archive_path, message
+    except Exception as e:  # noqa: BLE001
+        if archive_path and os.path.exists(archive_path):
+            os.unlink(archive_path)
+        yield None, f"❌ Không thể đóng gói audio: {e}"
+    finally:
+        for path in audio_paths:
+            if os.path.exists(path):
+                os.unlink(path)
+            os.rmdir(os.path.dirname(path))
