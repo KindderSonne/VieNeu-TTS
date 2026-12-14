@@ -22,6 +22,7 @@ import yaml
 import gc
 
 from vieneu.core_xpu import XPUVieNeuTTS
+from apps.srt_speech import srt_files_to_speech
 from vieneu_utils.core_utils import split_text_into_chunks, join_audio_chunks, env_bool
 # PuncNormalizer = sea_g2p.Normalizer luôn bật punc_norm=True.
 from vieneu_utils.phonemize_text import PuncNormalizer as Normalizer, normalize_to_chunks
@@ -79,6 +80,7 @@ tts = None
 current_backbone = None
 current_codec = None
 model_loaded = False
+_SRT_BATCH_STOP_EVENT = threading.Event()
 
 # Normalizer (module-level singleton)
 _text_normalizer = Normalizer()
@@ -685,6 +687,31 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS (XPU)", head=head_html) a
                     lines=4,
                     value=DEFAULT_TEXT_GPU,
                 )
+
+                with gr.Accordion("📝 Tạo audio hàng loạt từ SRT", open=True):
+                    gr.Markdown(
+                        "Chọn nhiều file **.srt** để tạo audio riêng theo tên từng file phụ đề; "
+                        "kết quả được đóng gói trong một file ZIP."
+                    )
+                    srt_batch_files = gr.File(
+                        label="Các file phụ đề .srt",
+                        file_types=[".srt"],
+                        file_count="multiple",
+                        type="filepath",
+                    )
+                    srt_batch_voice = gr.Dropdown(
+                        choices=[], value=None, label="Giọng mẫu", interactive=False
+                    )
+                    with gr.Row():
+                        srt_batch_keep_timing = gr.Checkbox(
+                            value=True, label="Giữ đúng mốc thời gian"
+                        )
+                        srt_batch_format = gr.Radio(
+                            ["wav", "mp3"], value="wav", label="Định dạng xuất"
+                        )
+                    btn_generate_srt_batch = gr.Button(
+                        "🎵 Tạo audio hàng loạt", variant="primary", interactive=False
+                    )
                 
                 with gr.Tabs() as tabs:
                     with gr.TabItem("👤 Preset", id="preset_mode") as tab_preset:
@@ -757,6 +784,7 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS (XPU)", head=head_html) a
                     type="filepath",
                     autoplay=True
                 )
+                srt_batch_output = gr.File(label="📦 Tải các audio SRT (.zip)")
                 with gr.Group():
                     status_output = gr.Textbox(
                         label="Trạng thái", 
@@ -802,11 +830,29 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS (XPU)", head=head_html) a
             outputs=[custom_backbone_base_model, custom_audio, custom_text]
         )
 
-        btn_load.click(
+        load_event = btn_load.click(
             fn=load_model,
             inputs=[backbone_select, codec_select, device_choice, 
                     custom_backbone_model_id, custom_backbone_base_model, custom_backbone_hf_token],
             outputs=[model_status, btn_generate, btn_load, btn_stop, voice_select, tab_preset, tab_custom, tabs, current_mode_state]
+        )
+
+        def _srt_batch_voice_updates():
+            if not model_loaded or tts is None:
+                return gr.update(choices=[], value=None), gr.update(interactive=False)
+            voices = tts.list_preset_voices()
+            values = [voice[1] if isinstance(voice, tuple) else voice for voice in voices]
+            default_voice = getattr(tts, "_default_voice", None)
+            if default_voice not in values and values:
+                default_voice = values[0]
+            return (
+                gr.update(choices=voices, value=default_voice),
+                gr.update(interactive=bool(values) and hasattr(tts, "infer_batch")),
+            )
+
+        load_event.then(
+            fn=_srt_batch_voice_updates,
+            outputs=[srt_batch_voice, btn_generate_srt_batch],
         )
         
         generate_event = btn_generate.click(
@@ -823,6 +869,42 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS (XPU)", head=head_html) a
         btn_stop.click(fn=None, cancels=[generate_event])
         btn_stop.click(lambda: (None, "⏹️ Đã dừng tạo giọng nói.", ""), outputs=[audio_output, status_output, estimate_output])
         btn_stop.click(lambda: gr.update(interactive=False), outputs=btn_stop)
+
+        def _request_srt_batch_stop():
+            _SRT_BATCH_STOP_EVENT.set()
+
+        btn_stop.click(_request_srt_batch_stop)
+
+        def _run_srt_batch(srt_paths, voice_choice, keep_timing, fmt, use_batch_flag, batch_size):
+            _SRT_BATCH_STOP_EVENT.clear()
+            configured_batch_size = max(1, int(batch_size)) if use_batch_flag else 1
+            yield from srt_files_to_speech(
+                tts,
+                srt_paths,
+                voice_choice,
+                bool(keep_timing),
+                fmt,
+                stop_requested=_SRT_BATCH_STOP_EVENT.is_set,
+                batch_size=configured_batch_size,
+            )
+
+        srt_batch_event = btn_generate_srt_batch.click(
+            fn=wrap_with_estimate(_run_srt_batch),
+            inputs=[
+                srt_batch_files, srt_batch_voice, srt_batch_keep_timing, srt_batch_format,
+                use_batch, max_batch_size_run,
+            ],
+            outputs=[srt_batch_output, status_output, estimate_output],
+        )
+        btn_generate_srt_batch.click(lambda: None, outputs=srt_batch_output)
+        btn_generate_srt_batch.click(lambda: gr.update(interactive=True), outputs=btn_stop)
+        btn_generate_srt_batch.click(
+            lambda: gr.update(interactive=False), outputs=btn_generate_srt_batch
+        )
+        srt_batch_event.then(lambda: gr.update(interactive=False), outputs=btn_stop)
+        srt_batch_event.then(
+            lambda: gr.update(interactive=True), outputs=btn_generate_srt_batch
+        )
 
         demo.load(
             fn=restore_ui_state,

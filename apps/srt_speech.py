@@ -182,32 +182,32 @@ def srt_to_speech(
     if not voice_id:
         voice_id = getattr(tts, "_default_voice", None)
     try:
-        tts.get_preset_voice(voice_id)
+        preset_voice = tts.get_preset_voice(voice_id)
     except Exception as e:  # noqa: BLE001
         yield None, f"❌ Giọng không hợp lệ: {e}"
         return
 
     sr = int(getattr(tts, "sample_rate", 48000))
     n = len(cues)
-    # Only the PyTorch/CUDA engine batches; on CPU (ONNX) infer_batch would run
-    # the cues one after another anyway, so go cue by cue there and report
-    # per cue — a 32-cue "batch" on CPU is minutes of silence in the status.
-    dev = getattr(getattr(tts, "engine", None), "device", None)
-    is_cuda = dev is not None and getattr(dev, "type", None) == "cuda"
-    if not is_cuda:
+    device = getattr(getattr(tts, "engine", None), "device", None)
+    if device is None:
+        device = getattr(getattr(tts, "backbone", None), "device", None)
+    device_type = getattr(device, "type", None)
+    uses_accelerator = device_type in {"cuda", "xpu"}
+    if not uses_accelerator:
         batch_size = 1
     batches = [cues[i:i + batch_size] for i in range(0, n, batch_size)]
-    unit = "batch" if is_cuda else "đoạn"
+    unit = "batch" if uses_accelerator else "đoạn"
     clips: list[np.ndarray] = []
     t0 = time.time()
-    where = f"GPU, gộp {batch_size} câu/lượt" if is_cuda else "CPU, từng câu"
+    where = f"GPU/XPU, gộp {batch_size} câu/lượt" if uses_accelerator else "CPU, từng câu"
     yield None, f"📄 {n} câu thoại, giọng {voice_id} ({where}). Đang xử lý {unit} 1/{len(batches)}..."
     for bi, batch in enumerate(batches, 1):
         if stop_requested():
             yield None, "⏹️ Đã dừng."
             return
         try:
-            wavs = tts.infer_batch([c.text for c in batch], voice=voice_id)
+            wavs = tts.infer_batch([c.text for c in batch], voice=preset_voice)
         except Exception as e:  # noqa: BLE001
             yield None, f"❌ Lỗi tổng hợp ở {unit} {bi}: {e}"
             return

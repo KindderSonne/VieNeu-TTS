@@ -2134,17 +2134,28 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
                             inputs=[srt_file],
                             label="Ví dụ file .srt (bấm để nạp thử — số thứ tự, mốc thời gian, lời thoại)",
                         )
-                        gr.Markdown("### Tạo audio hàng loạt")
+                    with gr.Tab("📚 SRT hàng loạt", id="srt_batch_tab") as srt_batch_tab:
                         gr.Markdown(
                             "Chọn nhiều file **.srt** để tạo **một audio riêng cho mỗi file**. "
-                            "Các audio tạo được sẽ được đóng gói thành một file ZIP."
+                            "Audio giữ tên tương ứng với file phụ đề và được đóng gói trong một file ZIP."
                         )
-                        srt_files = gr.File(
+                        srt_batch_files = gr.File(
                             label="📝 Các file phụ đề .srt",
                             file_types=[".srt"],
                             file_count="multiple",
                             type="filepath",
                         )
+                        srt_batch_voice = gr.Dropdown(
+                            choices=[], value=None, label="Giọng mẫu", allow_custom_value=True
+                        )
+                        with gr.Row():
+                            srt_batch_keep_timing = gr.Checkbox(
+                                value=True, label="Giữ đúng mốc thời gian",
+                                info="Chèn khoảng lặng theo phụ đề; câu nào đọc dài hơn khung thì câu sau lùi lại. Bỏ chọn để nối liền các câu.",
+                            )
+                            srt_batch_format = gr.Radio(
+                                ["wav", "mp3"], value="wav", label="Định dạng xuất"
+                            )
                         btn_generate_srt_batch = gr.Button(
                             "🎵 Tạo audio hàng loạt", variant="primary", interactive=False
                         )
@@ -2619,12 +2630,12 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
 
         # --- SRT → speech ---
         def _srt_voices():
-            """The loaded model's presets for the SRT tab, fetched when the tab
-            opens so the tab needs no plumbing into the model-load handler."""
+            """Refresh presets and button states when either SRT tab opens."""
             if not model_loaded or tts is None:
                 return (
                     gr.update(choices=[], value=None),
                     gr.update(interactive=False),
+                    gr.update(choices=[], value=None),
                     gr.update(interactive=False),
                 )
             try:
@@ -2639,12 +2650,17 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
             return (
                 gr.update(choices=voices, value=default_v),
                 gr.update(interactive=interactive),
+                gr.update(choices=voices, value=default_v),
                 gr.update(interactive=interactive),
             )
 
         srt_tab.select(
             _srt_voices,
-            outputs=[srt_voice, btn_generate_srt, btn_generate_srt_batch],
+            outputs=[srt_voice, btn_generate_srt, srt_batch_voice, btn_generate_srt_batch],
+        )
+        srt_batch_tab.select(
+            _srt_voices,
+            outputs=[srt_voice, btn_generate_srt, srt_batch_voice, btn_generate_srt_batch],
         )
 
         def _srt_run(srt_path, voice_choice, keep_timing, fmt, use_batch_flag, batch_size):
@@ -2675,7 +2691,10 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
 
         srt_batch_gen_event = btn_generate_srt_batch.click(
             fn=wrap_with_estimate(_srt_batch_run),
-            inputs=[srt_files, srt_voice, srt_keep_timing, srt_format, use_batch, max_batch_size_run],
+            inputs=[
+                srt_batch_files, srt_batch_voice, srt_batch_keep_timing, srt_batch_format,
+                use_batch, max_batch_size_run,
+            ],
             outputs=[srt_batch_output, status_output, estimate_output],
         )
         btn_generate_srt_batch.click(lambda: None, outputs=[srt_batch_output])

@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 import zipfile
 
 import numpy as np
@@ -12,10 +13,21 @@ class FakeTTS:
 
     def get_preset_voice(self, voice_id):
         assert voice_id == "Voice"
+        return {"voice_id": voice_id}
 
     def infer_batch(self, texts, voice):
-        assert voice == "Voice"
+        assert voice == {"voice_id": "Voice"}
         return [np.zeros(1000, dtype=np.float32) for _ in texts]
+
+
+class FakeXPUTTS(FakeTTS):
+    def __init__(self):
+        self.backbone = SimpleNamespace(device=SimpleNamespace(type="xpu"))
+        self.batch_calls = []
+
+    def infer_batch(self, texts, voice):
+        self.batch_calls.append(texts)
+        return super().infer_batch(texts, voice)
 
 
 def _write_srt(path, text="Xin chào."):
@@ -80,6 +92,27 @@ def test_srt_to_speech_uses_the_srt_basename_for_audio(tmp_path):
     try:
         assert Path(audio_path).name == "subtitles.vi.wav"
         assert "✅ Xong" in status
+    finally:
+        Path(audio_path).unlink(missing_ok=True)
+        Path(audio_path).parent.rmdir()
+
+
+def test_srt_to_speech_batches_cues_on_xpu(tmp_path):
+    srt_path = tmp_path / "two-cues.srt"
+    srt_path.write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\nXin chào.\n\n"
+        "2\n00:00:01,000 --> 00:00:02,000\nTạm biệt.\n",
+        encoding="utf-8",
+    )
+    tts = FakeXPUTTS()
+    results = list(srt_to_speech(tts, str(srt_path), "Voice", True, "wav", lambda: False, 2))
+
+    audio_path, status = results[-1]
+    assert audio_path is not None
+    try:
+        assert tts.batch_calls == [["Xin chào.", "Tạm biệt."]]
+        assert "GPU/XPU, gộp 2 câu/lượt" in results[0][1]
+        assert "✅ Xong 2 câu" in status
     finally:
         Path(audio_path).unlink(missing_ok=True)
         Path(audio_path).parent.rmdir()
